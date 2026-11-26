@@ -51,9 +51,10 @@ interface LivePayload {
     liquidity_usd: number;
     volume_24h: number;
     dex_id: string;
+    trade_size_usd: number;
     risk_gate_approved: boolean;
     risk_gate_reason: string;
-    estimated_500_usd_buy: {
+    estimated_buy: {
       spot_price: number;
       effective_price: number;
       amount_quote: number;
@@ -146,21 +147,37 @@ export default function DashboardPage() {
   const executeBacktest = useCallback(async () => {
     setLoadingBt(true);
     setErrorMsg(null);
+    const payload = {
+      ema_fast: emaFast,
+      ema_slow: emaSlow,
+      rsi_period: rsiPeriod,
+      rsi_buy_threshold: rsiThreshold,
+      stop_loss_pct: stopLossPct,
+    };
+
     try {
       const res = await fetch(`${API_BASE}/api/backtest`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ema_fast: emaFast,
-          ema_slow: emaSlow,
-          rsi_period: rsiPeriod,
-          rsi_buy_threshold: rsiThreshold,
-          stop_loss_pct: stopLossPct,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Backtest error");
       setBacktest(data);
+
+      // Keep rolling holdout windows synchronized with the active UI parameters
+      const qs = new URLSearchParams({
+        ema_fast: String(emaFast),
+        ema_slow: String(emaSlow),
+        rsi_period: String(rsiPeriod),
+        rsi_buy_threshold: String(rsiThreshold),
+        stop_loss_pct: String(stopLossPct),
+      });
+      const wfRes = await fetch(`${API_BASE}/api/walk-forward?${qs.toString()}`);
+      if (wfRes.ok) {
+        const wfData = await wfRes.json();
+        setWfWindows(wfData.windows || []);
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Backtest request failed");
     } finally {
@@ -168,25 +185,12 @@ export default function DashboardPage() {
     }
   }, [emaFast, emaSlow, rsiPeriod, rsiThreshold, stopLossPct]);
 
-  const fetchWalkForward = useCallback(async () => {
-    try {
-      const res = await fetch(`${API_BASE}/api/walk-forward`);
-      if (res.ok) {
-        const data = await res.json();
-        setWfWindows(data.windows || []);
-      }
-    } catch {
-      // Non-blocking secondary metric
-    }
-  }, []);
-
   useEffect(() => {
     fetchLive();
     executeBacktest();
-    fetchWalkForward();
     const interval = setInterval(fetchLive, 12000);
     return () => clearInterval(interval);
-  }, [fetchLive, executeBacktest, fetchWalkForward]);
+  }, [fetchLive, executeBacktest]);
 
   const triggerPaperStep = async (forceSignal: "BUY" | "SELL" | null = null) => {
     setLoadingStep(true);
@@ -249,6 +253,8 @@ export default function DashboardPage() {
       setSendingChat(false);
     }
   };
+
+  const estBuy = liveData?.market?.estimated_buy;
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 font-sans">
@@ -364,7 +370,7 @@ export default function DashboardPage() {
                       : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  1. Backtest &amp; Walk-Forward (2,000 Candles)
+                  1. Backtest &amp; Rolling Holdout (2,000 Candles)
                 </button>
                 <button
                   onClick={() => setActiveTab("live")}
@@ -455,11 +461,11 @@ export default function DashboardPage() {
                   trades={backtest?.trades || []}
                 />
 
-                {/* Walk-Forward Validation Table */}
+                {/* 3:1 Rolling Holdout Validation Table */}
                 {wfWindows.length > 0 && (
                   <div className="p-3.5 rounded-lg border border-zinc-800 bg-zinc-950">
                     <div className="text-xs font-medium text-zinc-200 mb-2">
-                      3:1 Walk-Forward Validation (Out-of-Sample Generalization Check)
+                      3:1 Rolling Holdout Validation (Fixed-Parameter Out-of-Sample Slice Check)
                     </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs font-mono text-left">
@@ -503,29 +509,27 @@ export default function DashboardPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="p-3.5 rounded-lg border border-zinc-800 bg-zinc-950 space-y-2">
                     <div className="text-xs font-medium text-zinc-200">
-                      Live Constant-Product (x·y=k) AMM Quote ($500 Order)
+                      Live Constant-Product (x·y=k) AMM Quote ($
+                      {liveData?.market.trade_size_usd ?? 500} Order)
                     </div>
-                    {liveData ? (
+                    {estBuy ? (
                       <div className="text-xs font-mono space-y-1 text-zinc-300">
                         <div className="flex justify-between">
                           <span className="text-zinc-500">Spot Price:</span>
-                          <span>${liveData.market.estimated_500_usd_buy.spot_price}</span>
+                          <span>${estBuy.spot_price}</span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-zinc-500">Effective Fill Price:</span>
-                          <span className="text-amber-300">
-                            ${liveData.market.estimated_500_usd_buy.effective_price}
-                          </span>
+                          <span className="text-amber-300">${estBuy.effective_price}</span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-zinc-500">AMM Price Impact:</span>
-                          <span>{liveData.market.estimated_500_usd_buy.slippage_pct}%</span>
+                          <span>{estBuy.slippage_pct}%</span>
                         </div>
                         <div className="flex justify-between">
                           <span className="text-zinc-500">LP Fee (0.25%) + Gas:</span>
                           <span>
-                            ${liveData.market.estimated_500_usd_buy.fee_usd} + $
-                            {liveData.market.estimated_500_usd_buy.gas_usd}
+                            ${estBuy.fee_usd} + ${estBuy.gas_usd}
                           </span>
                         </div>
                       </div>

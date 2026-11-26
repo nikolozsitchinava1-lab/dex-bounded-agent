@@ -1,11 +1,16 @@
+import math
 from config import settings
 
 
+def _validate_finite_positive(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number.")
+
+
 def _validate_pool_and_amount(amount: float, reserve_base: float, reserve_quote: float) -> None:
-    if amount <= 0:
-        raise ValueError("Swap amount must be positive.")
-    if reserve_base <= 0 or reserve_quote <= 0:
-        raise ValueError("Pool reserves must be positive.")
+    _validate_finite_positive("Swap amount", amount)
+    _validate_finite_positive("reserve_base", reserve_base)
+    _validate_finite_positive("reserve_quote", reserve_quote)
 
 
 def simulate_amm_buy(amount_quote: float, reserve_base: float, reserve_quote: float) -> dict:
@@ -13,7 +18,7 @@ def simulate_amm_buy(amount_quote: float, reserve_base: float, reserve_quote: fl
     fee_rate = settings.LP_FEE_RATE
     effective_in = amount_quote * (1.0 - fee_rate)
     amount_base_out = reserve_base - (reserve_base * reserve_quote) / (reserve_quote + effective_in)
-    if amount_base_out <= 0:
+    if not math.isfinite(amount_base_out) or amount_base_out <= 0:
         raise ValueError("Simulated AMM buy output is non-positive.")
 
     spot_price = reserve_quote / reserve_base
@@ -38,7 +43,7 @@ def simulate_amm_sell(amount_base: float, reserve_base: float, reserve_quote: fl
     fee_rate = settings.LP_FEE_RATE
     effective_in = amount_base * (1.0 - fee_rate)
     amount_quote_out = reserve_quote - (reserve_base * reserve_quote) / (reserve_base + effective_in)
-    if amount_quote_out <= 0:
+    if not math.isfinite(amount_quote_out) or amount_quote_out <= 0:
         raise ValueError("Simulated AMM sell output is non-positive.")
 
     spot_price = reserve_quote / reserve_base
@@ -65,8 +70,23 @@ def evaluate_risk_gate(
     reserve_quote: float,
     daily_pnl_pct: float = 0.0,
 ) -> tuple[bool, str]:
+    if side not in ("BUY", "SELL"):
+        return False, f"BLOCKED: Invalid trade side '{side}'."
+
     if side == "SELL":
         return True, "APPROVED: SELL orders are never blocked."
+
+    for label, val in (
+        ("amount_quote", amount_quote),
+        ("liquidity_usd", liquidity_usd),
+        ("reserve_quote", reserve_quote),
+        ("daily_pnl_pct", daily_pnl_pct),
+    ):
+        if not math.isfinite(val):
+            return False, f"BLOCKED: Non-finite risk input '{label}'."
+
+    if amount_quote <= 0:
+        return False, "BLOCKED: Order amount must be positive."
 
     if liquidity_usd < settings.MIN_LIQUIDITY_USD:
         return False, f"BLOCKED: Pool liquidity ${liquidity_usd:,.2f} < minimum ${settings.MIN_LIQUIDITY_USD:,.2f}."

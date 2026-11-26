@@ -7,3 +7,15 @@ backend/__pycache__/
 frontend/node_modules/
 frontend/.next/
 .DS_Store
+
+# Virtual environments & dependencies
+.venv/
+venv/
+**/node_modules/
+**/.next/
+
+# Secrets & runtime SQLite state
+**/.env
+backend/dex_bot.db
+backend/*.db-wal
+backend/*.db-shm

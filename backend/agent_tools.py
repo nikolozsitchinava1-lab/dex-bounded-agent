@@ -1,16 +1,23 @@
 import asyncio
 import json
+import random
+import sqlite3
 import time
-import pandas as pd
-from openai import AsyncOpenAI, APIError, RateLimitError
+from openai import AsyncOpenAI, APIError, APITimeoutError, RateLimitError
 from config import settings
-from database import get_conn
-from data_fetcher import fetch_dexscreener_snapshot
+from database import atomic_transaction, get_conn
+from data_fetcher import (
+    StaleMarketDataError,
+    backfill_historical_ohlcv,
+    ensure_fresh_candles,
+    fetch_dexscreener_snapshot,
+)
 from simulator import simulate_amm_buy, simulate_amm_sell, evaluate_risk_gate
 from strategy import StrategyParams, compute_indicators
 from backtester import load_candles_df, run_backtest
 
 POSITION_EPS = 1e-6
+_last_snapshot_cache: dict | None = None
 
 SYSTEM_PROMPT = """You are a Bounded-Autonomy DEX Trading Orchestrator for the locked Raydium SOL/USDC pool.
 RULES:
@@ -20,15 +27,15 @@ RULES:
 4. Explain returned tool metrics concisely and accurately."""
 
 
-def _log_tool(tool_name: str, input_data: dict, output_data: dict) -> dict:
+def _log_tool(tool_name: str, input_data: dict, output_data: dict, user_id: str = "default") -> dict:
     now_ts = int(time.time())
     in_str = json.dumps(input_data)
     out_str = json.dumps(output_data)
     conn = get_conn()
     try:
         conn.execute(
-            "INSERT INTO agent_audit_log (timestamp, tool_name, input_json, output_json) VALUES (?, ?, ?, ?)",
-            (now_ts, tool_name, in_str, out_str),
+            "INSERT INTO agent_audit_log (user_id, timestamp, tool_name, input_json, output_json) VALUES (?, ?, ?, ?, ?)",
+            (user_id, now_ts, tool_name, in_str, out_str),
         )
         conn.commit()
     finally:
@@ -36,17 +43,14 @@ def _log_tool(tool_name: str, input_data: dict, output_data: dict) -> dict:
     return {"timestamp": now_ts, "tool_name": tool_name, "input": input_data, "output": output_data}
 
 
-def _compute_portfolio_raw() -> dict:
-    conn = get_conn()
-    try:
-        trades = conn.execute(
-            "SELECT * FROM simulated_trades WHERE mode = 'PAPER' ORDER BY id ASC"
-        ).fetchall()
-        latest_snap = conn.execute(
-            "SELECT * FROM live_snapshots ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    finally:
-        conn.close()
+def _compute_portfolio_from_conn(conn: sqlite3.Connection, user_id: str = "default") -> dict:
+    trades = conn.execute(
+        "SELECT * FROM simulated_trades WHERE user_id = ? AND mode = 'PAPER' ORDER BY id ASC",
+        (user_id,),
+    ).fetchall()
+    latest_snap = conn.execute(
+        "SELECT * FROM live_snapshots ORDER BY id DESC LIMIT 1"
+    ).fetchone()
 
     now_ts = int(time.time())
     cutoff_24h = now_ts - 86400
@@ -85,6 +89,7 @@ def _compute_portfolio_raw() -> dict:
     daily_pnl_pct = (realized_24h + unrealized_pnl) / settings.INITIAL_CAPITAL_USD
 
     return {
+        "user_id": user_id,
         "cash_exact": cash,
         "pos_base_exact": pos_base,
         "open_entry_cost": open_entry_cost,
@@ -99,9 +104,18 @@ def _compute_portfolio_raw() -> dict:
     }
 
 
-def tool_get_portfolio_metrics() -> dict:
-    raw = _compute_portfolio_raw()
+def _compute_portfolio_raw(user_id: str = "default") -> dict:
+    conn = get_conn()
+    try:
+        return _compute_portfolio_from_conn(conn, user_id=user_id)
+    finally:
+        conn.close()
+
+
+def tool_get_portfolio_metrics(user_id: str = "default") -> dict:
+    raw = _compute_portfolio_raw(user_id=user_id)
     return {
+        "user_id": user_id,
         "cash_usd": round(raw["cash_exact"], 2),
         "position_base_sol": round(raw["pos_base_exact"], 6),
         "current_spot_price": round(raw["spot"], 4),
@@ -113,32 +127,20 @@ def tool_get_portfolio_metrics() -> dict:
     }
 
 
-async def get_live_market_state(use_cache_if_fresh: bool = False) -> dict:
+async def get_live_market_state(use_cache_if_fresh: bool = False, user_id: str = "default") -> dict:
+    global _last_snapshot_cache
     snap: dict | None = None
-    if use_cache_if_fresh:
-        conn = get_conn()
-        try:
-            row = conn.execute(
-                "SELECT * FROM live_snapshots ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-        finally:
-            conn.close()
-        if row and (int(time.time()) - int(row["timestamp"])) <= 30 and float(row["reserve_base"]) > 0 and float(row["reserve_quote"]) > 0:
-            snap = {
-                "pair_address": row["pair_address"],
-                "timestamp": int(row["timestamp"]),
-                "price_usd": float(row["price_usd"]),
-                "reserve_base": float(row["reserve_base"]),
-                "reserve_quote": float(row["reserve_quote"]),
-                "liquidity_usd": float(row["liquidity_usd"]),
-                "volume_24h": 0.0,
-                "dex_id": "raydium",
-            }
+    now_ts = int(time.time())
+
+    if use_cache_if_fresh and _last_snapshot_cache is not None:
+        if (now_ts - int(_last_snapshot_cache["timestamp"])) <= 30:
+            snap = dict(_last_snapshot_cache)
 
     if snap is None:
         snap = await fetch_dexscreener_snapshot()
+        _last_snapshot_cache = dict(snap)
 
-    raw_portfolio = _compute_portfolio_raw()
+    raw_portfolio = _compute_portfolio_raw(user_id=user_id)
     allowed, reason = evaluate_risk_gate(
         "BUY",
         settings.TRADE_SIZE_USD,
@@ -156,8 +158,8 @@ async def get_live_market_state(use_cache_if_fresh: bool = False) -> dict:
     }
 
 
-async def tool_get_live_dexscreener_state() -> dict:
-    return await get_live_market_state(use_cache_if_fresh=False)
+async def tool_get_live_dexscreener_state(user_id: str = "default") -> dict:
+    return await get_live_market_state(use_cache_if_fresh=False, user_id=user_id)
 
 
 def tool_run_strategy_backtest(
@@ -180,58 +182,101 @@ def tool_run_strategy_backtest(
     return summary
 
 
-async def tool_step_paper_trader(force_signal: str | None = None) -> dict:
+async def tool_step_paper_trader(
+    force_signal: str | None = None,
+    user_id: str = "default",
+    idempotency_key: str | None = None,
+) -> dict:
+    global _last_snapshot_cache
     snap = await fetch_dexscreener_snapshot()
-    raw_portfolio = _compute_portfolio_raw()
-    pos_base = raw_portfolio["pos_base_exact"]
-    cash = raw_portfolio["cash_exact"]
-    default_params = StrategyParams()
+    _last_snapshot_cache = dict(snap)
 
-    candles_df = load_candles_df(120)
-    signal = "HOLD"
-    stop_triggered = False
-
-    if force_signal in ("BUY", "SELL"):
-        signal = force_signal
-    else:
-        if pos_base > POSITION_EPS and raw_portfolio["open_entry_eff_price"] > 0:
-            if snap["price_usd"] <= raw_portfolio["open_entry_eff_price"] * (1.0 - default_params.stop_loss_pct):
-                signal = "SELL"
-                stop_triggered = True
-
-        if not stop_triggered and len(candles_df) >= 50:
-            ind = compute_indicators(candles_df, default_params)
-            signal = str(ind.iloc[-1]["exec_signal"])
-
-    if signal == "BUY" and pos_base <= POSITION_EPS:
-        required_cash = settings.TRADE_SIZE_USD + settings.ESTIMATED_GAS_USD
-        if cash < required_cash:
+    try:
+        ensure_fresh_candles()
+    except StaleMarketDataError:
+        await backfill_historical_ohlcv(target_candles=2000)
+        try:
+            ensure_fresh_candles()
+        except StaleMarketDataError as stale_exc:
             return {
                 "action": "REJECTED",
-                "reason": f"BLOCKED: Paper cash ${cash:.2f} < required ${required_cash:.2f}.",
+                "reason": str(stale_exc),
                 "snapshot": snap,
             }
 
-        allowed, reason = evaluate_risk_gate(
-            "BUY",
-            settings.TRADE_SIZE_USD,
-            snap["liquidity_usd"],
-            snap["reserve_quote"],
-            raw_portfolio["daily_pnl_pct"],
-        )
-        if not allowed:
-            return {"action": "REJECTED", "reason": reason, "snapshot": snap}
+    candles_df = load_candles_df(120)
+    default_params = StrategyParams()
 
-        fill = simulate_amm_buy(settings.TRADE_SIZE_USD, snap["reserve_base"], snap["reserve_quote"])
-        conn = get_conn()
-        try:
+    # Atomic read-check-write inside BEGIN IMMEDIATE to prevent duplicate concurrent BUYs/SELLs
+    with atomic_transaction() as conn:
+        if idempotency_key:
+            existing = conn.execute(
+                "SELECT * FROM simulated_trades WHERE user_id = ? AND idempotency_key = ?",
+                (user_id, idempotency_key),
+            ).fetchone()
+            if existing:
+                return {
+                    "action": f"IDEMPOTENT_REPLAY_{existing['side']}",
+                    "reason": "Duplicate idempotency_key returned existing committed fill.",
+                    "trade_id": existing["id"],
+                    "spot_price": existing["spot_price"],
+                    "effective_price": existing["effective_price"],
+                }
+
+        raw_portfolio = _compute_portfolio_from_conn(conn, user_id=user_id)
+        pos_base = raw_portfolio["pos_base_exact"]
+        cash = raw_portfolio["cash_exact"]
+        signal = "HOLD"
+        stop_triggered = False
+
+        if force_signal in ("BUY", "SELL"):
+            signal = force_signal
+        else:
+            if pos_base > POSITION_EPS and raw_portfolio["open_entry_eff_price"] > 0:
+                if snap["price_usd"] <= raw_portfolio["open_entry_eff_price"] * (1.0 - default_params.stop_loss_pct):
+                    signal = "SELL"
+                    stop_triggered = True
+
+            if not stop_triggered and len(candles_df) >= 50:
+                ind = compute_indicators(candles_df, default_params)
+                signal = str(ind.iloc[-1]["exec_signal"])
+
+        if signal == "BUY":
+            if pos_base > POSITION_EPS:
+                return {
+                    "action": "REJECTED",
+                    "reason": "BLOCKED: Single-position invariant active; close open SOL position first.",
+                    "snapshot": snap,
+                }
+
+            required_cash = settings.TRADE_SIZE_USD + settings.ESTIMATED_GAS_USD
+            if cash < required_cash:
+                return {
+                    "action": "REJECTED",
+                    "reason": f"BLOCKED: Paper cash ${cash:.2f} < required ${required_cash:.2f}.",
+                    "snapshot": snap,
+                }
+
+            allowed, reason = evaluate_risk_gate(
+                "BUY",
+                settings.TRADE_SIZE_USD,
+                snap["liquidity_usd"],
+                snap["reserve_quote"],
+                raw_portfolio["daily_pnl_pct"],
+            )
+            if not allowed:
+                return {"action": "REJECTED", "reason": reason, "snapshot": snap}
+
+            fill = simulate_amm_buy(settings.TRADE_SIZE_USD, snap["reserve_base"], snap["reserve_quote"])
             conn.execute(
                 """
                 INSERT INTO simulated_trades
-                (mode, timestamp, side, spot_price, effective_price, amount_quote, amount_base, fee_usd, slippage_pct, gas_usd, pnl_net)
-                VALUES ('PAPER', ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 0.0)
+                (user_id, idempotency_key, mode, timestamp, side, spot_price, effective_price, amount_quote, amount_base, fee_usd, slippage_pct, gas_usd, pnl_net)
+                VALUES (?, ?, 'PAPER', ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 0.0)
                 """,
                 (
+                    user_id,
+                    idempotency_key,
                     snap["timestamp"],
                     fill["spot_price"],
                     fill["effective_price"],
@@ -242,25 +287,29 @@ async def tool_step_paper_trader(force_signal: str | None = None) -> dict:
                     fill["gas_usd"],
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
-        return {"action": "EXECUTED_BUY", "reason": reason, "fill": fill}
+            return {"action": "EXECUTED_BUY", "reason": reason, "fill": fill}
 
-    if signal == "SELL" and pos_base > POSITION_EPS:
-        fill = simulate_amm_sell(pos_base, snap["reserve_base"], snap["reserve_quote"])
-        entry_cost = raw_portfolio["open_entry_cost"] or settings.TRADE_SIZE_USD
-        pnl_net = round((fill["amount_quote"] - fill["gas_usd"]) - entry_cost, 4)
+        if signal == "SELL":
+            if pos_base <= POSITION_EPS:
+                return {
+                    "action": "REJECTED",
+                    "reason": "BLOCKED: No open SOL position to sell.",
+                    "snapshot": snap,
+                }
 
-        conn = get_conn()
-        try:
+            fill = simulate_amm_sell(pos_base, snap["reserve_base"], snap["reserve_quote"])
+            entry_cost = raw_portfolio["open_entry_cost"] or settings.TRADE_SIZE_USD
+            pnl_net = round((fill["amount_quote"] - fill["gas_usd"]) - entry_cost, 4)
+
             conn.execute(
                 """
                 INSERT INTO simulated_trades
-                (mode, timestamp, side, spot_price, effective_price, amount_quote, amount_base, fee_usd, slippage_pct, gas_usd, pnl_net)
-                VALUES ('PAPER', ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?)
+                (user_id, idempotency_key, mode, timestamp, side, spot_price, effective_price, amount_quote, amount_base, fee_usd, slippage_pct, gas_usd, pnl_net)
+                VALUES (?, ?, 'PAPER', ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    user_id,
+                    idempotency_key,
                     snap["timestamp"],
                     fill["spot_price"],
                     fill["effective_price"],
@@ -272,11 +321,8 @@ async def tool_step_paper_trader(force_signal: str | None = None) -> dict:
                     pnl_net,
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
-        reason = "Triggered by stop-loss protection." if stop_triggered else "Strategy/manual exit executed."
-        return {"action": "EXECUTED_SELL", "reason": reason, "pnl_net": pnl_net, "fill": fill}
+            reason = "Triggered by stop-loss protection." if stop_triggered else "Strategy/manual exit executed."
+            return {"action": "EXECUTED_SELL", "reason": reason, "pnl_net": pnl_net, "fill": fill}
 
     return {
         "action": "NO_OP",
@@ -341,88 +387,118 @@ TOOLS_SCHEMA = [
 ]
 
 
-async def _chat_with_fallback(client: AsyncOpenAI, messages: list[dict]):
-    last_exc: Exception | None = None
-    for model_name in settings.get_llm_models():
-        for attempt in range(2):
-            try:
-                return await client.chat.completions.create(
-                    model=model_name,
-                    messages=messages,
-                    tools=TOOLS_SCHEMA,
-                    tool_choice="auto",
-                )
-            except (RateLimitError, APIError) as exc:
-                last_exc = exc
-                await asyncio.sleep(1.0 * (attempt + 1))
-    raise RuntimeError(f"All configured LLM models failed: {last_exc}")
+async def _chat_with_openrouter_routing(
+    client: AsyncOpenAI, messages: list[dict], require_tool: bool
+):
+    models = settings.get_llm_models()
+    primary_model = models[0]
+    tool_choice = "required" if require_tool else "auto"
+
+    for attempt in range(2):
+        try:
+            return await client.chat.completions.create(
+                model=primary_model,
+                messages=messages,
+                tools=TOOLS_SCHEMA,
+                tool_choice=tool_choice,
+                extra_body={"models": models},
+            )
+        except RateLimitError:
+            if attempt == 0:
+                await asyncio.sleep(0.75 + random.uniform(0.0, 0.5))
+                continue
+            raise
+        except APIError as exc:
+            status = getattr(exc, "status_code", None)
+            if status in (500, 502, 503, 504) and attempt == 0:
+                await asyncio.sleep(0.75 + random.uniform(0.0, 0.5))
+                continue
+            raise
 
 
-async def run_agent_chat(user_message: str) -> dict:
+async def run_agent_chat(user_message: str, user_id: str = "default") -> dict:
     if not settings.LLM_API_KEY:
         raise ValueError("LLM_API_KEY is missing in backend/.env")
 
-    client = AsyncOpenAI(api_key=settings.LLM_API_KEY, base_url=settings.LLM_BASE_URL)
+    client = AsyncOpenAI(
+        api_key=settings.LLM_API_KEY,
+        base_url=settings.LLM_BASE_URL,
+        timeout=settings.LLM_TIMEOUT_SEC,
+        max_retries=0,
+    )
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_message},
     ]
     executed_logs: list[dict] = []
 
-    for _ in range(4):
-        response = await _chat_with_fallback(client, messages)
-        msg = response.choices[0].message
+    try:
+        for turn in range(4):
+            response = await _chat_with_openrouter_routing(
+                client, messages, require_tool=(turn == 0)
+            )
+            msg = response.choices[0].message
 
-        assistant_msg: dict = {
-            "role": "assistant",
-            "content": msg.content or "",
+            assistant_msg: dict = {
+                "role": "assistant",
+                "content": msg.content or "",
+            }
+            if msg.tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments or "{}",
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            messages.append(assistant_msg)
+
+            if not msg.tool_calls:
+                return {"reply": msg.content or "", "tool_logs": executed_logs}
+
+            for tc in msg.tool_calls:
+                fn_name = tc.function.name
+                args: dict = {}
+                try:
+                    parsed = json.loads(tc.function.arguments or "{}")
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Tool arguments must be a JSON object.")
+                    args = parsed
+
+                    if fn_name == "get_live_dexscreener_state":
+                        result = await tool_get_live_dexscreener_state(user_id=user_id)
+                    elif fn_name == "run_strategy_backtest":
+                        result = await asyncio.to_thread(tool_run_strategy_backtest, **args)
+                    elif fn_name == "step_paper_trader":
+                        result = await tool_step_paper_trader(user_id=user_id, **args)
+                    elif fn_name == "get_portfolio_metrics":
+                        result = tool_get_portfolio_metrics(user_id=user_id)
+                    else:
+                        result = {"error": f"Unknown tool {fn_name}"}
+                except Exception as exc:
+                    result = {"error": f"{type(exc).__name__}: {exc}"}
+
+                log_entry = _log_tool(fn_name, args, result, user_id=user_id)
+                executed_logs.append(log_entry)
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": json.dumps(result),
+                })
+    except APITimeoutError:
+        return {
+            "reply": "Agent request timed out after 20s before completing all tool synthesis steps.",
+            "error_code": "LLM_TIMEOUT",
+            "tool_logs": executed_logs,
         }
-        if msg.tool_calls:
-            assistant_msg["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments or "{}",
-                    },
-                }
-                for tc in msg.tool_calls
-            ]
-        messages.append(assistant_msg)
 
-        if not msg.tool_calls:
-            return {"reply": msg.content or "", "tool_logs": executed_logs}
-
-        for tc in msg.tool_calls:
-            fn_name = tc.function.name
-            args: dict = {}
-            try:
-                parsed = json.loads(tc.function.arguments or "{}")
-                if not isinstance(parsed, dict):
-                    raise ValueError("Tool arguments must be a JSON object.")
-                args = parsed
-
-                if fn_name == "get_live_dexscreener_state":
-                    result = await tool_get_live_dexscreener_state()
-                elif fn_name == "run_strategy_backtest":
-                    result = await asyncio.to_thread(tool_run_strategy_backtest, **args)
-                elif fn_name == "step_paper_trader":
-                    result = await tool_step_paper_trader(**args)
-                elif fn_name == "get_portfolio_metrics":
-                    result = tool_get_portfolio_metrics()
-                else:
-                    result = {"error": f"Unknown tool {fn_name}"}
-            except Exception as exc:
-                result = {"error": f"{type(exc).__name__}: {exc}"}
-
-            log_entry = _log_tool(fn_name, args, result)
-            executed_logs.append(log_entry)
-
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": json.dumps(result),
-            })
-
-    return {"reply": "Completed tool execution steps.", "tool_logs": executed_logs}
+    return {
+        "reply": "Agent reached the maximum 4-turn tool execution limit before finalizing a summary.",
+        "error_code": "MAX_TOOL_TURNS_EXCEEDED",
+        "tool_logs": executed_logs,
+    }
